@@ -1,0 +1,1516 @@
+-- Snowy HUbz | Snow farm
+-- Auto farm des SnowCoin avec panneau "Snow farm".
+-- Touche - = Auto farm ON / OFF
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local VirtualUser = game:GetService("VirtualUser")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+-- remotes du jeu (créés par SnowCoinSystem côté serveur)
+local remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
+local gameplayRemotes = remotes and remotes:WaitForChild("Gameplay", 10)
+local coinCollectedEvent = gameplayRemotes and gameplayRemotes:WaitForChild("CoinCollected", 10)
+local coinsStartedEvent = gameplayRemotes and gameplayRemotes:WaitForChild("CoinsStarted", 10)
+
+local player = Players.LocalPlayer
+local character = player.Character or player.CharacterAdded:Wait()
+local rootPart = character:WaitForChild("HumanoidRootPart")
+local humanoid = character:WaitForChild("Humanoid")
+
+-- config
+local COIN_NAME = "SnowCoin"       -- nom des pièces de neige (Part ou Model)
+local BAG_MAX = 50                 -- capacité du sac
+local MAX_DIST = 1000
+local TARGET_SPEED = 24            -- vitesse (modifiable avec le slider)
+local MIN_SPEED, MAX_SPEED = 10, 60
+local RESET_DELAY = 5.0
+local ROUND_START_DELAY = 1.5
+local STUCK_TIMEOUT = 6
+local PICKUP_DIST = 12
+local TOGGLE_KEY = Enum.KeyCode.Minus
+-- end of the config
+
+local enabled = false
+local resetWhenFull = true
+local afkActive = true
+local resetting = false
+local activeCoins = {}
+local blacklistedCoins = {}
+local currentTarget = nil
+local targetSince = 0
+local noCoinsStartTime = nil
+local smoothVel = Vector3.zero
+local alignOrientation = nil
+local lastSafeCFrame = nil
+local lastSafeTime = 0
+local serverHopEnabled = false
+local SMOOTHNESS = 6   -- plus grand = réagit plus vite, plus petit = plus doux
+local bagCount = 0
+local sessionCount = 0
+
+local linearVelocity = nil
+local velocityAttachment = nil
+local noclipConnection = nil
+local heartbeatConnection = nil
+local coinAddedConnection = nil
+local coinRemovedConnection = nil
+local coinsStartedConnection = nil
+local coinCollectedConnection = nil
+
+local characterParts = {}
+
+-- UI refs (remplies plus bas)
+local setStatus = function() end
+local updateCounter = function() end
+local setAutoFarmToggle = function() end
+
+----------------------------------------------------------------
+-- Farm
+----------------------------------------------------------------
+local function updateCharacterParts()
+	characterParts = {}
+	if not character then return end
+	for _, part in ipairs(character:GetChildren()) do
+		if part:IsA("BasePart") then
+			table.insert(characterParts, part)
+		end
+	end
+end
+
+local function restoreCollision()
+	for _, part in ipairs(characterParts) do
+		if part and part.Parent then
+			part.CanCollide = true
+		end
+	end
+end
+
+local function cleanupConnections()
+	if heartbeatConnection then heartbeatConnection:Disconnect() heartbeatConnection = nil end
+	if noclipConnection then noclipConnection:Disconnect() noclipConnection = nil end
+	if coinAddedConnection then coinAddedConnection:Disconnect() coinAddedConnection = nil end
+	if coinRemovedConnection then coinRemovedConnection:Disconnect() coinRemovedConnection = nil end
+	if coinsStartedConnection then coinsStartedConnection:Disconnect() coinsStartedConnection = nil end
+	if coinCollectedConnection then coinCollectedConnection:Disconnect() coinCollectedConnection = nil end
+end
+
+local function stopMovement()
+	smoothVel = Vector3.zero
+	if linearVelocity then
+		linearVelocity.VectorVelocity = Vector3.zero
+		linearVelocity.Enabled = false
+	end
+	if alignOrientation then
+		alignOrientation.Enabled = false
+	end
+	if rootPart then
+		rootPart.AssemblyLinearVelocity = Vector3.zero
+		rootPart.AssemblyAngularVelocity = Vector3.zero
+	end
+end
+
+local function setupVelocity()
+	if not rootPart then return end
+
+	velocityAttachment = rootPart:FindFirstChild("FarmAttachment")
+	if not velocityAttachment then
+		velocityAttachment = Instance.new("Attachment")
+		velocityAttachment.Name = "FarmAttachment"
+		velocityAttachment.Parent = rootPart
+	end
+
+	linearVelocity = rootPart:FindFirstChild("FarmLinearVelocity")
+	if not linearVelocity then
+		linearVelocity = Instance.new("LinearVelocity")
+		linearVelocity.Name = "FarmLinearVelocity"
+		linearVelocity.Attachment0 = velocityAttachment
+		linearVelocity.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+		linearVelocity.RelativeTo = Enum.ActuatorRelativeTo.World
+		linearVelocity.MaxForce = math.huge
+		linearVelocity.VectorVelocity = Vector3.zero
+		linearVelocity.Enabled = false
+		linearVelocity.Parent = rootPart
+	end
+
+	-- garde le personnage droit et le tourne en douceur dans le sens du déplacement
+	alignOrientation = rootPart:FindFirstChild("FarmAlign")
+	if not alignOrientation then
+		alignOrientation = Instance.new("AlignOrientation")
+		alignOrientation.Name = "FarmAlign"
+		alignOrientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
+		alignOrientation.Attachment0 = velocityAttachment
+		alignOrientation.RigidityEnabled = false
+		alignOrientation.MaxTorque = math.huge
+		alignOrientation.Responsiveness = 12
+		local look = rootPart.CFrame.LookVector
+		local flat = Vector3.new(look.X, 0, look.Z)
+		if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
+		alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, flat)
+		alignOrientation.Enabled = false
+		alignOrientation.Parent = rootPart
+	end
+end
+
+local function isCoin(inst)
+	return inst.Name == COIN_NAME and (inst:IsA("BasePart") or inst:IsA("Model"))
+end
+
+local function getCoinPosition(coin)
+	if coin:IsA("BasePart") then
+		return coin.Position
+	end
+	if coin:IsA("Model") then
+		return coin:GetPivot().Position
+	end
+	return nil
+end
+
+local function hasActiveCoins()
+	for coin in pairs(activeCoins) do
+		if coin.Parent and not blacklistedCoins[coin] then
+			return true
+		end
+	end
+	return false
+end
+
+local function findNearestCoin()
+	if not rootPart then return nil end
+	local best, bestDist = nil, MAX_DIST
+	for coin in pairs(activeCoins) do
+		if coin.Parent and not blacklistedCoins[coin] then
+			local pos = getCoinPosition(coin)
+			if pos then
+				local d = (pos - rootPart.Position).Magnitude
+				if d < bestDist then
+					best, bestDist = coin, d
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function scanCoins()
+	activeCoins = {}
+	for _, inst in ipairs(Workspace:GetDescendants()) do
+		if isCoin(inst) then
+			activeCoins[inst] = true
+		end
+	end
+end
+
+local function resetCharacter()
+	if resetting then return end
+	resetting = true
+	stopMovement()
+	currentTarget = nil
+	noCoinsStartTime = nil
+	blacklistedCoins = {}
+	if humanoid and humanoid.Health > 0 then
+		humanoid.Health = 0
+	end
+	task.delay(6, function() resetting = false end)
+end
+
+local function startFarm()
+	cleanupConnections()
+	setupVelocity()
+	updateCharacterParts()
+	scanCoins()
+
+	coinAddedConnection = Workspace.DescendantAdded:Connect(function(inst)
+		if isCoin(inst) then
+			activeCoins[inst] = true
+			noCoinsStartTime = nil
+		end
+	end)
+
+	coinRemovedConnection = Workspace.DescendantRemoving:Connect(function(inst)
+		if activeCoins[inst] then
+			local pos = getCoinPosition(inst)
+			activeCoins[inst] = nil
+			blacklistedCoins[inst] = nil
+			if inst == currentTarget then
+				currentTarget = nil
+			end
+			-- pièce ramassée = on était à côté (fallback si les remotes n'existent pas)
+			if pos and rootPart and not coinCollectedEvent and (pos - rootPart.Position).Magnitude <= PICKUP_DIST then
+				bagCount += 1
+				sessionCount += 1
+				updateCounter()
+			end
+		end
+	end)
+
+	-- comptage exact via les remotes du jeu (Remotes.Gameplay)
+	if coinCollectedEvent then
+		coinCollectedConnection = coinCollectedEvent.OnClientEvent:Connect(function(newCount)
+			if type(newCount) == "number" then
+				if newCount > bagCount then
+					sessionCount += newCount - bagCount
+				end
+				bagCount = newCount
+				updateCounter()
+			end
+		end)
+	end
+	if coinsStartedEvent then
+		coinsStartedConnection = coinsStartedEvent.OnClientEvent:Connect(function()
+			noCoinsStartTime = nil
+			blacklistedCoins = {}
+		end)
+	end
+
+	-- noclip pendant le farm
+	noclipConnection = RunService.Stepped:Connect(function()
+		if not enabled then return end
+		for _, part in ipairs(characterParts) do
+			if part and part.Parent then
+				part.CanCollide = false
+			end
+		end
+	end)
+
+	smoothVel = Vector3.zero
+	lastSafeCFrame = rootPart.CFrame
+	lastSafeTime = os.clock()
+	-- le personnage joue l'animation de chute pendant le farm
+	humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+
+	-- vitesse voulue selon l'état du farm
+	local function computeDesiredVelocity()
+		-- sac plein : le farm s'arrête jusqu'à l'arrivée des prochaines pièces
+		if bagCount >= BAG_MAX then
+			if resetWhenFull then
+				setStatus("Bag full, resetting")
+				resetCharacter()
+			else
+				setStatus("Bag full, waiting for coins")
+			end
+			return Vector3.zero
+		end
+
+		-- plus de pièces
+		if not hasActiveCoins() then
+			currentTarget = nil
+			if bagCount > 0 then
+				if resetWhenFull then
+					noCoinsStartTime = noCoinsStartTime or os.clock()
+					setStatus("All collected, resetting")
+					if os.clock() - noCoinsStartTime >= RESET_DELAY then
+						resetCharacter()
+					end
+				else
+					setStatus("All collected")
+				end
+			else
+				setStatus("Waiting for a round")
+			end
+			return Vector3.zero
+		end
+
+		noCoinsStartTime = nil
+		setStatus("Farming")
+
+		if not currentTarget or not currentTarget.Parent or blacklistedCoins[currentTarget] then
+			currentTarget = findNearestCoin()
+			targetSince = os.clock()
+		end
+		if not currentTarget then
+			return Vector3.zero
+		end
+
+		-- bloqué trop longtemps sur la même pièce
+		if os.clock() - targetSince > STUCK_TIMEOUT then
+			blacklistedCoins[currentTarget] = true
+			currentTarget = nil
+			return Vector3.zero
+		end
+
+		local pos = getCoinPosition(currentTarget)
+		if not pos then
+			blacklistedCoins[currentTarget] = true
+			currentTarget = nil
+			return Vector3.zero
+		end
+
+		local offset = pos - rootPart.Position
+		local dist = offset.Magnitude
+		if dist < 1.5 then
+			return Vector3.zero
+		end
+		-- ralentit doucement en arrivant sur la pièce
+		local speed = TARGET_SPEED * math.clamp(dist / 6, 0.4, 1)
+		return offset.Unit * speed
+	end
+
+	heartbeatConnection = RunService.Heartbeat:Connect(function(dt)
+		if not enabled or resetting then return end
+		if not rootPart or not rootPart.Parent or humanoid.Health <= 0 then return end
+		if not linearVelocity or not linearVelocity.Parent then
+			setupVelocity()
+		end
+
+		-- force l'état Freefall : le perso joue l'animation de chute pendant le farm
+		if humanoid:GetState() ~= Enum.HumanoidStateType.Freefall then
+			humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+		end
+
+		-- anti-chute : si on passe sous la map, retour au dernier point sûr
+		local voidY = Workspace.FallenPartsDestroyHeight + 100
+		if rootPart.Position.Y < voidY then
+			if lastSafeCFrame then
+				rootPart.CFrame = lastSafeCFrame
+				smoothVel = Vector3.zero
+			end
+		elseif os.clock() - lastSafeTime > 0.5 then
+			lastSafeCFrame = rootPart.CFrame
+			lastSafeTime = os.clock()
+		end
+
+		-- mouvement lissé (accélération / décélération progressives)
+		local desired = computeDesiredVelocity()
+		smoothVel = smoothVel:Lerp(desired, 1 - math.exp(-dt * SMOOTHNESS))
+
+		-- le LinearVelocity reste actif même à l'arrêt : le perso flotte sur place
+		linearVelocity.Enabled = true
+		linearVelocity.VectorVelocity = smoothVel
+		rootPart.AssemblyAngularVelocity = Vector3.zero
+
+		local flat = Vector3.new(smoothVel.X, 0, smoothVel.Z)
+		if alignOrientation then
+			alignOrientation.Enabled = true
+			if flat.Magnitude > 2 then
+				alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, flat)
+			end
+		end
+	end)
+end
+
+local function stopFarm()
+	stopMovement()
+	cleanupConnections()
+	restoreCollision()
+	if humanoid then
+		humanoid.PlatformStand = false
+	end
+	currentTarget = nil
+	noCoinsStartTime = nil
+	setStatus("Off")
+end
+
+local function setEnabled(value)
+	enabled = value
+	if enabled then
+		setStatus("Waiting for a round")
+		startFarm()
+	else
+		stopFarm()
+	end
+	setAutoFarmToggle(enabled)
+end
+
+-- respawn : on reprend le farm si Auto farm est activé
+player.CharacterAdded:Connect(function(newCharacter)
+	character = newCharacter
+	rootPart = newCharacter:WaitForChild("HumanoidRootPart")
+	humanoid = newCharacter:WaitForChild("Humanoid")
+	linearVelocity, velocityAttachment = nil, nil
+	resetting = false
+	bagCount = 0
+	currentTarget = nil
+	noCoinsStartTime = nil
+	updateCounter()
+	if enabled then
+		task.wait(ROUND_START_DELAY)
+		if enabled then
+			startFarm()
+		end
+	end
+end)
+
+-- anti-AFK
+player.Idled:Connect(function()
+	if afkActive then
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end
+end)
+
+----------------------------------------------------------------
+-- Anti-AFK renforcé : petit "clic" régulier en plus de l'événement Idled
+task.spawn(function()
+	while true do
+		task.wait(55)
+		if afkActive then
+			pcall(function()
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton2(Vector2.new())
+			end)
+		end
+	end
+end)
+
+-- Server hop : change de serveur si le serveur est vide ou si des amis y sont
+-- (téléportation depuis le client, les réglages sont conservés)
+local TeleportService = game:GetService("TeleportService")
+
+
+local lastHop = 0
+local friendCache = {}
+
+local function isFriend(p)
+	if friendCache[p.UserId] == nil then
+		local ok, res = pcall(function()
+			return player:IsFriendsWith(p.UserId)
+		end)
+		friendCache[p.UserId] = ok and res or false
+	end
+	return friendCache[p.UserId]
+end
+
+local function shouldHop()
+	local others = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= player then
+			table.insert(others, p)
+		end
+	end
+	if #others == 0 then
+		return true, "empty"
+	end
+	for _, p in ipairs(others) do
+		if isFriend(p) then
+			return true, "friends"
+		end
+	end
+	return false
+end
+
+local function requestHop(reason)
+	if os.clock() - lastHop < 20 then return end
+	lastHop = os.clock()
+	setStatus("Server hop...")
+	-- on garde les réglages pour reprendre le farm dans le nouveau serveur
+	local data = {
+		snowy = {
+			enabled = enabled,
+			hop = serverHopEnabled,
+			reset = resetWhenFull,
+			afk = afkActive,
+			speed = TARGET_SPEED,
+			session = sessionCount,
+		},
+	}
+	pcall(function()
+		TeleportService:Teleport(game.PlaceId, player, data)
+	end)
+end
+
+task.spawn(function()
+	while true do
+		task.wait(5)
+		if serverHopEnabled then
+			local hop, reason = shouldHop()
+			if hop then
+				requestHop(reason)
+			end
+		end
+	end
+end)
+
+----------------------------------------------------------------
+-- UI : panneau "Snow farm" (style moderne)
+----------------------------------------------------------------
+local C_TOP = Color3.fromRGB(23, 30, 43)
+local C_BOT = Color3.fromRGB(12, 15, 22)
+local C_CARD = Color3.fromRGB(28, 36, 51)
+local C_CARD_HOVER = Color3.fromRGB(34, 44, 62)
+local C_LINE = Color3.fromRGB(70, 90, 122)
+local TEXT = Color3.fromRGB(238, 243, 250)
+local MUTED = Color3.fromRGB(134, 146, 166)
+local ACCENT = Color3.fromRGB(110, 200, 255)
+local ACCENT2 = Color3.fromRGB(175, 230, 255)
+local OFF = Color3.fromRGB(58, 66, 82)
+local GREEN = Color3.fromRGB(95, 220, 150)
+local AMBER = Color3.fromRGB(255, 196, 90)
+
+local function new(class, props, parent)
+	local inst = Instance.new(class)
+	for k, v in pairs(props) do
+		inst[k] = v
+	end
+	inst.Parent = parent
+	return inst
+end
+
+local function round(inst, radius)
+	return new("UICorner", {CornerRadius = UDim.new(0, radius)}, inst)
+end
+
+local function stroke(inst, color, thickness, transparency)
+	return new("UIStroke", {
+		Color = color,
+		Thickness = thickness,
+		Transparency = transparency or 0,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}, inst)
+end
+
+local function gradient(inst, c0, c1, rotation)
+	return new("UIGradient", {
+		Color = ColorSequence.new(c0, c1),
+		Rotation = rotation or 0,
+	}, inst)
+end
+
+local function tween(inst, time, props)
+	TweenService:Create(inst, TweenInfo.new(time, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+end
+
+local gui = new("ScreenGui", {
+	Name = "SnowyHubAutofarmGui",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	DisplayOrder = 50,
+}, player:WaitForChild("PlayerGui"))
+
+local PANEL_W, PANEL_H, HEADER_H = 320, 536, 56
+
+local panel = new("Frame", {
+	Name = "Panel",
+	Size = UDim2.fromOffset(PANEL_W, PANEL_H),
+	Position = UDim2.new(0, 24, 0.5, -PANEL_H / 2),
+	BackgroundColor3 = Color3.new(1, 1, 1),
+	BorderSizePixel = 0,
+	ClipsDescendants = true,
+}, gui)
+round(panel, 20)
+gradient(panel, C_TOP, C_BOT, 90)
+stroke(panel, C_LINE, 1, 0.5)
+
+-- animation d'ouverture
+local openScale = new("UIScale", {Scale = 0.92}, panel)
+tween(openScale, 0.25, {Scale = 1})
+
+----------------------------------------------------------------
+-- En-tête
+----------------------------------------------------------------
+local titleBar = new("Frame", {
+	Size = UDim2.new(1, 0, 0, HEADER_H),
+	BackgroundTransparency = 1,
+}, panel)
+
+new("TextLabel", {
+	Size = UDim2.new(1, -100, 0, 22),
+	Position = UDim2.fromOffset(20, 10),
+	BackgroundTransparency = 1,
+	Text = "Snow farm",
+	Font = Enum.Font.GothamBold,
+	TextSize = 18,
+	TextColor3 = TEXT,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+
+new("TextLabel", {
+	Size = UDim2.new(1, -100, 0, 14),
+	Position = UDim2.fromOffset(20, 32),
+	BackgroundTransparency = 1,
+	Text = "Snowy HUbz",
+	Font = Enum.Font.Gotham,
+	TextSize = 12,
+	TextColor3 = MUTED,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+
+local function headerButton(text, xOffset, textSize)
+	local b = new("TextButton", {
+		Size = UDim2.fromOffset(30, 30),
+		Position = UDim2.new(1, xOffset, 0.5, -15),
+		BackgroundColor3 = C_CARD,
+		BackgroundTransparency = 1,
+		Text = text,
+		Font = Enum.Font.GothamBold,
+		TextSize = textSize,
+		TextColor3 = MUTED,
+		AutoButtonColor = false,
+	}, titleBar)
+	round(b, 15)
+	b.MouseEnter:Connect(function()
+		tween(b, 0.12, {BackgroundTransparency = 0, TextColor3 = TEXT})
+	end)
+	b.MouseLeave:Connect(function()
+		tween(b, 0.12, {BackgroundTransparency = 1, TextColor3 = MUTED})
+	end)
+	return b
+end
+
+local minimizeBtn = headerButton("—", -76, 13)
+local closeBtn = headerButton("×", -42, 22)
+
+local body = new("Frame", {
+	Size = UDim2.new(1, 0, 1, -HEADER_H),
+	Position = UDim2.fromOffset(0, HEADER_H),
+	BackgroundTransparency = 1,
+}, panel)
+
+----------------------------------------------------------------
+-- Carte principale : icône, compteur, session, barre
+----------------------------------------------------------------
+local hero = new("Frame", {
+	Size = UDim2.new(1, -32, 0, 102),
+	Position = UDim2.fromOffset(16, 4),
+	BackgroundColor3 = C_CARD,
+	BorderSizePixel = 0,
+}, body)
+round(hero, 16)
+stroke(hero, C_LINE, 1, 0.75)
+
+local icon = new("ImageLabel", {
+	Name = "SnowIcon",
+	Size = UDim2.fromOffset(56, 52),
+	Position = UDim2.fromOffset(10, 8),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	Image = "rbxassetid://119419233054880",
+	ScaleType = Enum.ScaleType.Fit,
+}, hero)
+
+-- fond de l'icône rendu transparent (retire le fond sombre collé aux bords de l'image)
+task.spawn(function()
+	local AssetService = game:GetService("AssetService")
+	local ok = pcall(function()
+		local img = AssetService:CreateEditableImageAsync(Content.fromAssetId(119419233054880))
+		local w, h = img.Size.X, img.Size.Y
+		local buf = img:ReadPixelsBuffer(Vector2.zero, Vector2.new(w, h))
+		local br, bgc, bb = buffer.readu8(buf, 0), buffer.readu8(buf, 1), buffer.readu8(buf, 2)
+		local TOL = 60
+
+		local function isBg(i)
+			local o = i * 4
+			local dr = buffer.readu8(buf, o) - br
+			local dg = buffer.readu8(buf, o + 1) - bgc
+			local db = buffer.readu8(buf, o + 2) - bb
+			return dr * dr + dg * dg + db * db <= TOL * TOL
+		end
+
+		local visited, stack = {}, {}
+		local function push(x, y)
+			if x < 0 or y < 0 or x >= w or y >= h then return end
+			local i = y * w + x
+			if visited[i] then return end
+			visited[i] = true
+			if isBg(i) then table.insert(stack, i) end
+		end
+		for x = 0, w - 1 do push(x, 0) push(x, h - 1) end
+		for y = 0, h - 1 do push(0, y) push(w - 1, y) end
+
+		while #stack > 0 do
+			local i = table.remove(stack)
+			buffer.writeu8(buf, i * 4 + 3, 0)
+			local x, y = i % w, i // w
+			push(x + 1, y) push(x - 1, y) push(x, y + 1) push(x, y - 1)
+		end
+
+		img:WritePixelsBuffer(Vector2.zero, Vector2.new(w, h), buf)
+		icon.ImageContent = Content.fromObject(img)
+	end)
+	-- si ça échoue, l'icône normale reste affichée
+	if not ok then
+		icon.Image = "rbxassetid://119419233054880"
+	end
+end)
+
+new("TextLabel", {
+	Size = UDim2.fromOffset(120, 14),
+	Position = UDim2.fromOffset(76, 12),
+	BackgroundTransparency = 1,
+	Text = "SNOW TOKENS",
+	Font = Enum.Font.GothamBold,
+	TextSize = 11,
+	TextColor3 = MUTED,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, hero)
+
+local countLabel = new("TextLabel", {
+	Size = UDim2.fromOffset(130, 40),
+	Position = UDim2.fromOffset(76, 28),
+	BackgroundTransparency = 1,
+	RichText = true,
+	Text = "",
+	Font = Enum.Font.GothamBold,
+	TextSize = 34,
+	TextColor3 = TEXT,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, hero)
+
+local sessionLabel = new("TextLabel", {
+	Size = UDim2.fromOffset(90, 26),
+	Position = UDim2.new(1, -102, 0, 22),
+	BackgroundTransparency = 1,
+	Text = "+0",
+	Font = Enum.Font.GothamBold,
+	TextSize = 20,
+	TextColor3 = ACCENT,
+	TextXAlignment = Enum.TextXAlignment.Right,
+}, hero)
+
+new("TextLabel", {
+	Size = UDim2.fromOffset(90, 14),
+	Position = UDim2.new(1, -102, 0, 48),
+	BackgroundTransparency = 1,
+	Text = "this session",
+	Font = Enum.Font.Gotham,
+	TextSize = 12,
+	TextColor3 = MUTED,
+	TextXAlignment = Enum.TextXAlignment.Right,
+}, hero)
+
+local barBack = new("Frame", {
+	Size = UDim2.new(1, -28, 0, 8),
+	Position = UDim2.fromOffset(14, 82),
+	BackgroundColor3 = Color3.fromRGB(18, 23, 33),
+	BorderSizePixel = 0,
+}, hero)
+round(barBack, 4)
+
+local barFill = new("Frame", {
+	Size = UDim2.fromScale(0, 1),
+	BackgroundColor3 = Color3.new(1, 1, 1),
+	BorderSizePixel = 0,
+}, barBack)
+round(barFill, 4)
+gradient(barFill, ACCENT, ACCENT2, 0)
+
+updateCounter = function()
+	countLabel.Text = string.format(
+		'%d <font size="16" color="rgb(134,146,166)">/ %d</font>', bagCount, BAG_MAX)
+	sessionLabel.Text = "+" .. sessionCount
+	tween(barFill, 0.25, {
+		Size = UDim2.fromScale(math.clamp(bagCount / BAG_MAX, 0, 1), 1),
+	})
+end
+
+----------------------------------------------------------------
+-- Lignes avec interrupteur
+----------------------------------------------------------------
+local function makeToggle(y, title, subtitle, default, onChanged, withDot)
+	local row = new("Frame", {
+		Size = UDim2.new(1, -32, 0, 56),
+		Position = UDim2.fromOffset(16, y),
+		BackgroundColor3 = C_CARD,
+		BorderSizePixel = 0,
+	}, body)
+	round(row, 14)
+	stroke(row, C_LINE, 1, 0.8)
+	row.MouseEnter:Connect(function() tween(row, 0.12, {BackgroundColor3 = C_CARD_HOVER}) end)
+	row.MouseLeave:Connect(function() tween(row, 0.12, {BackgroundColor3 = C_CARD}) end)
+
+	local textX = 16
+	local dot = nil
+	if withDot then
+		dot = new("Frame", {
+			Size = UDim2.fromOffset(8, 8),
+			Position = UDim2.fromOffset(16, 35),
+			BackgroundColor3 = OFF,
+			BorderSizePixel = 0,
+		}, row)
+		round(dot, 4)
+	end
+
+	new("TextLabel", {
+		Size = UDim2.new(1, -90, 0, 22),
+		Position = UDim2.fromOffset(textX, 9),
+		BackgroundTransparency = 1,
+		Text = title,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 16,
+		TextColor3 = TEXT,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, row)
+
+	local sub = new("TextLabel", {
+		Size = UDim2.new(1, -90, 0, 14),
+		Position = UDim2.fromOffset(withDot and 30 or textX, 31),
+		BackgroundTransparency = 1,
+		Text = subtitle or "",
+		Font = Enum.Font.Gotham,
+		TextSize = 12,
+		TextColor3 = MUTED,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, row)
+
+	local track = new("TextButton", {
+		Size = UDim2.fromOffset(48, 28),
+		Position = UDim2.new(1, -62, 0.5, -14),
+		Text = "",
+		AutoButtonColor = false,
+		BackgroundColor3 = OFF,
+	}, row)
+	round(track, 14)
+
+	local knob = new("Frame", {
+		Size = UDim2.fromOffset(22, 22),
+		Position = UDim2.new(0, 3, 0.5, -11),
+		BackgroundColor3 = TEXT,
+		BorderSizePixel = 0,
+	}, track)
+	round(knob, 11)
+
+	local value = default
+	local function render()
+		tween(track, 0.18, {BackgroundColor3 = value and ACCENT or OFF})
+		tween(knob, 0.18, {
+			Position = value and UDim2.new(1, -25, 0.5, -11) or UDim2.new(0, 3, 0.5, -11),
+			BackgroundColor3 = value and Color3.fromRGB(14, 24, 36) or TEXT,
+		})
+	end
+	render()
+
+	track.MouseButton1Click:Connect(function()
+		value = not value
+		render()
+		onChanged(value)
+	end)
+
+	return function(v)
+		value = v
+		render()
+	end, sub, dot
+end
+
+local statusLabel, statusDot
+setAutoFarmToggle, statusLabel, statusDot = makeToggle(114, "Auto farm", "Off", false, function(v)
+	setEnabled(v)
+end, true)
+
+setStatus = function(text)
+	if statusLabel.Text == text then return end
+	statusLabel.Text = text
+	local color = ACCENT
+	if text == "Farming" then
+		color = GREEN
+	elseif text == "Off" then
+		color = OFF
+	elseif text:find("Bag full") or text:find("All collected") then
+		color = AMBER
+	end
+	statusDot.BackgroundColor3 = color
+end
+
+local setResetToggle = makeToggle(178, "Reset when full", "Respawn instead of waiting for new coins", false, function(v)
+	resetWhenFull = v
+end)
+
+----------------------------------------------------------------
+-- Slider de vitesse
+----------------------------------------------------------------
+local setAfkToggle = makeToggle(240, "Anti AFK", "Prevents the idle kick", afkActive, function(v)
+	afkActive = v
+end)
+
+local setHopToggle = makeToggle(302, "Server hop", "Hops if empty or friends join", serverHopEnabled, function(v)
+	serverHopEnabled = v
+end)
+
+local speedCard = new("Frame", {
+	Size = UDim2.new(1, -32, 0, 84),
+	Position = UDim2.fromOffset(16, 364),
+	BackgroundColor3 = C_CARD,
+	BorderSizePixel = 0,
+}, body)
+round(speedCard, 14)
+stroke(speedCard, C_LINE, 1, 0.8)
+
+new("TextLabel", {
+	Size = UDim2.fromOffset(120, 22),
+	Position = UDim2.fromOffset(16, 10),
+	BackgroundTransparency = 1,
+	Text = "Speed",
+	Font = Enum.Font.GothamMedium,
+	TextSize = 16,
+	TextColor3 = TEXT,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, speedCard)
+
+local speedPill = new("Frame", {
+	Size = UDim2.fromOffset(48, 24),
+	Position = UDim2.new(1, -62, 0, 9),
+	BackgroundColor3 = Color3.fromRGB(34, 58, 82),
+	BorderSizePixel = 0,
+}, speedCard)
+round(speedPill, 12)
+
+local speedLabel = new("TextLabel", {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundTransparency = 1,
+	Text = tostring(TARGET_SPEED),
+	Font = Enum.Font.GothamBold,
+	TextSize = 14,
+	TextColor3 = ACCENT2,
+}, speedPill)
+
+local sliderHit = new("TextButton", {
+	Size = UDim2.new(1, -32, 0, 26),
+	Position = UDim2.fromOffset(16, 40),
+	BackgroundTransparency = 1,
+	AutoButtonColor = false,
+	Text = "",
+}, speedCard)
+
+local sliderBar = new("Frame", {
+	Size = UDim2.new(1, 0, 0, 6),
+	Position = UDim2.new(0, 0, 0.5, -3),
+	BackgroundColor3 = Color3.fromRGB(18, 23, 33),
+	BorderSizePixel = 0,
+}, sliderHit)
+round(sliderBar, 3)
+
+local sliderFill = new("Frame", {
+	Size = UDim2.fromScale(0, 1),
+	BackgroundColor3 = Color3.new(1, 1, 1),
+	BorderSizePixel = 0,
+}, sliderBar)
+round(sliderFill, 3)
+gradient(sliderFill, ACCENT, ACCENT2, 0)
+
+local sliderKnob = new("Frame", {
+	Size = UDim2.fromOffset(20, 20),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0, 0.5),
+	BackgroundColor3 = TEXT,
+	BorderSizePixel = 0,
+	ZIndex = 2,
+}, sliderBar)
+round(sliderKnob, 10)
+stroke(sliderKnob, ACCENT, 2, 0)
+
+new("TextLabel", {
+	Size = UDim2.fromOffset(40, 12),
+	Position = UDim2.fromOffset(16, 66),
+	BackgroundTransparency = 1,
+	Text = tostring(MIN_SPEED),
+	Font = Enum.Font.Gotham,
+	TextSize = 11,
+	TextColor3 = MUTED,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, speedCard)
+
+new("TextLabel", {
+	Size = UDim2.fromOffset(40, 12),
+	Position = UDim2.new(1, -56, 0, 66),
+	BackgroundTransparency = 1,
+	Text = tostring(MAX_SPEED),
+	Font = Enum.Font.Gotham,
+	TextSize = 11,
+	TextColor3 = MUTED,
+	TextXAlignment = Enum.TextXAlignment.Right,
+}, speedCard)
+
+local function setSpeedAlpha(alpha)
+	alpha = math.clamp(alpha, 0, 1)
+	TARGET_SPEED = math.floor(MIN_SPEED + alpha * (MAX_SPEED - MIN_SPEED) + 0.5)
+	local a = (TARGET_SPEED - MIN_SPEED) / (MAX_SPEED - MIN_SPEED)
+	sliderFill.Size = UDim2.fromScale(a, 1)
+	sliderKnob.Position = UDim2.fromScale(a, 0.5)
+	speedLabel.Text = tostring(TARGET_SPEED)
+end
+setSpeedAlpha((TARGET_SPEED - MIN_SPEED) / (MAX_SPEED - MIN_SPEED))
+
+-- indication de la touche
+local keyName = TOGGLE_KEY == Enum.KeyCode.Minus and "-" or TOGGLE_KEY.Name
+new("TextLabel", {
+	Size = UDim2.new(1, -32, 0, 16),
+	Position = UDim2.fromOffset(16, 458),
+	BackgroundTransparency = 1,
+	Text = "Press [" .. keyName .. "] to toggle auto farm",
+	Font = Enum.Font.Gotham,
+	TextSize = 12,
+	TextColor3 = MUTED,
+}, body)
+
+----------------------------------------------------------------
+-- Interactions : slider, déplacement, réduire, fermer, touche
+----------------------------------------------------------------
+local draggingSlider = false
+local function sliderFromInput(input)
+	local alpha = (input.Position.X - sliderBar.AbsolutePosition.X) / sliderBar.AbsoluteSize.X
+	setSpeedAlpha(alpha)
+end
+
+sliderHit.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		draggingSlider = true
+		sliderFromInput(input)
+	end
+end)
+
+local draggingPanel = false
+local dragStart, panelStart
+
+titleBar.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		draggingPanel = true
+		dragStart = input.Position
+		panelStart = panel.Position
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if input.UserInputType ~= Enum.UserInputType.MouseMovement
+		and input.UserInputType ~= Enum.UserInputType.Touch then
+		return
+	end
+	if draggingSlider then
+		sliderFromInput(input)
+	elseif draggingPanel then
+		local delta = input.Position - dragStart
+		panel.Position = UDim2.new(
+			panelStart.X.Scale, panelStart.X.Offset + delta.X,
+			panelStart.Y.Scale, panelStart.Y.Offset + delta.Y)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		draggingSlider = false
+		draggingPanel = false
+	end
+end)
+
+local minimized = false
+minimizeBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	if minimized then
+		body.Visible = false
+		tween(panel, 0.2, {Size = UDim2.fromOffset(PANEL_W, HEADER_H)})
+	else
+		tween(panel, 0.2, {Size = UDim2.fromOffset(PANEL_W, PANEL_H)})
+		task.delay(0.1, function()
+			if not minimized then body.Visible = true end
+		end)
+	end
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+	setEnabled(false)
+	tween(openScale, 0.15, {Scale = 0.92})
+	task.wait(0.15)
+	gui:Destroy()
+end)
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then return end
+	if input.KeyCode == TOGGLE_KEY then
+		setEnabled(not enabled)
+	end
+end)
+
+updateCounter()
+
+----------------------------------------------------------------
+-- Effet de neige + intro
+----------------------------------------------------------------
+local function createSnow(container, cfg)
+	local rng = Random.new()
+	local flakes = {}
+	local color = cfg.color or Color3.new(1, 1, 1)
+	local speedMul = 1
+	local clock = 0
+
+	local function addFlake(randomY)
+		local size = rng:NextNumber(cfg.minSize, cfg.maxSize)
+		local depth = (size - cfg.minSize) / math.max(cfg.maxSize - cfg.minSize, 0.01)
+
+		local frame = Instance.new("Frame")
+		frame.Size = UDim2.fromOffset(size, size)
+		frame.BackgroundColor3 = color
+		frame.BackgroundTransparency = rng:NextNumber(cfg.minAlpha, cfg.maxAlpha)
+		frame.BorderSizePixel = 0
+		frame.Active = false
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(1, 0)
+		corner.Parent = frame
+
+		local h = container.AbsoluteSize.Y
+		table.insert(flakes, {
+			frame = frame,
+			size = size,
+			x = rng:NextNumber(),
+			y = randomY and rng:NextNumber() * h or (-size - rng:NextNumber() * 60),
+			-- les gros flocons (proches) tombent plus vite
+			speed = (cfg.minSpeed + (cfg.maxSpeed - cfg.minSpeed) * (0.25 + 0.75 * depth)) * rng:NextNumber(0.8, 1.2),
+			phase = rng:NextNumber(0, math.pi * 2),
+			freq = rng:NextNumber(0.4, 1.4),
+			drift = cfg.drift * rng:NextNumber(0.5, 1.5),
+		})
+		frame.Parent = container
+	end
+
+	local connection = RunService.Heartbeat:Connect(function(dt)
+		clock += dt
+		local size = container.AbsoluteSize
+		if size.X <= 0 then return end
+		for _, f in ipairs(flakes) do
+			f.y += f.speed * speedMul * dt
+			if f.y > size.Y + f.size then
+				f.y = -f.size
+				f.x = rng:NextNumber()
+			end
+			local px = f.x * size.X + math.sin(clock * f.freq + f.phase) * f.drift
+			f.frame.Position = UDim2.fromOffset(px, f.y)
+		end
+	end)
+
+	local controller = {}
+
+	function controller.setCount(n, fromTop)
+		while #flakes < n do addFlake(not fromTop) end
+		while #flakes > n do
+			local f = table.remove(flakes)
+			f.frame:Destroy()
+		end
+	end
+
+	function controller.setColor(c)
+		color = c
+		for _, f in ipairs(flakes) do
+			f.frame.BackgroundColor3 = c
+		end
+	end
+
+	function controller.setSpeed(m)
+		speedMul = m
+	end
+
+	function controller.destroy()
+		connection:Disconnect()
+		for _, f in ipairs(flakes) do
+			f.frame:Destroy()
+		end
+		flakes = {}
+	end
+
+	controller.setCount(cfg.count or 0, false)
+	return controller
+end
+
+-- neige qui tombe dans le panneau
+local panelSnow
+do
+	local snowLayer = Instance.new("Frame")
+	snowLayer.Name = "SnowLayer"
+	snowLayer.Size = UDim2.fromScale(1, 1)
+	snowLayer.BackgroundTransparency = 1
+	snowLayer.ClipsDescendants = true
+	snowLayer.Active = false
+	snowLayer.ZIndex = 5
+	snowLayer.Parent = panel
+
+	panelSnow = createSnow(snowLayer, {
+		count = 28,
+		minSize = 2, maxSize = 5,
+		minSpeed = 14, maxSpeed = 36,
+		drift = 12,
+		minAlpha = 0.35, maxAlpha = 0.8,
+		color = Color3.fromRGB(235, 246, 255),
+	})
+end
+
+-- intro : neige plein écran, l'écran devient blanc, puis "Welcome to Snowy Hub"
+local function playIntro()
+	local introGui = Instance.new("ScreenGui")
+	introGui.Name = "SnowyHubIntro"
+	introGui.ResetOnSpawn = false
+	introGui.IgnoreGuiInset = true
+	introGui.DisplayOrder = 1000
+	introGui.Parent = player:WaitForChild("PlayerGui")
+
+	-- fond de nuit
+	local root = Instance.new("Frame")
+	root.Size = UDim2.fromScale(1, 1)
+	root.BackgroundColor3 = Color3.new(1, 1, 1)
+	root.BackgroundTransparency = 1
+	root.BorderSizePixel = 0
+	root.Active = true -- bloque les clics pendant l'intro
+	root.Parent = introGui
+	gradient(root, Color3.fromRGB(28, 46, 76), Color3.fromRGB(8, 12, 22), 90)
+
+	-- le blanc qui monte (la neige s'accumule)
+	local drift = Instance.new("Frame")
+	drift.AnchorPoint = Vector2.new(0, 1)
+	drift.Position = UDim2.fromScale(0, 1)
+	drift.Size = UDim2.new(1, 0, 0, 0)
+	drift.BackgroundColor3 = Color3.new(1, 1, 1)
+	drift.BorderSizePixel = 0
+	drift.ZIndex = 3
+	drift.Parent = introGui
+	new("UIGradient", {
+		Rotation = 90,
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.1, 0),
+			NumberSequenceKeypoint.new(1, 0),
+		}),
+	}, drift)
+
+	-- neige plein écran
+	local snowGroup = Instance.new("CanvasGroup")
+	snowGroup.Size = UDim2.fromScale(1, 1)
+	snowGroup.BackgroundTransparency = 1
+	snowGroup.BorderSizePixel = 0
+	snowGroup.ZIndex = 2
+	snowGroup.Parent = introGui
+
+	local snow = createSnow(snowGroup, {
+		count = 0,
+		minSize = 3, maxSize = 9,
+		minSpeed = 70, maxSpeed = 190,
+		drift = 26,
+		minAlpha = 0.05, maxAlpha = 0.5,
+		color = Color3.new(1, 1, 1),
+	})
+
+	-- chargement
+	local loading = Instance.new("CanvasGroup")
+	loading.Size = UDim2.fromOffset(300, 60)
+	loading.AnchorPoint = Vector2.new(0.5, 0.5)
+	loading.Position = UDim2.fromScale(0.5, 0.5)
+	loading.BackgroundTransparency = 1
+	loading.GroupTransparency = 1
+	loading.ZIndex = 5
+	loading.Parent = introGui
+
+	local loadLabel = new("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 24),
+		BackgroundTransparency = 1,
+		Text = "Loading  0%",
+		Font = Enum.Font.GothamMedium,
+		TextSize = 16,
+		TextColor3 = Color3.fromRGB(200, 225, 245),
+	}, loading)
+
+	local loadBack = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 5),
+		Position = UDim2.fromOffset(0, 34),
+		BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+		BackgroundTransparency = 0.85,
+		BorderSizePixel = 0,
+	}, loading)
+	round(loadBack, 3)
+
+	local loadFill = new("Frame", {
+		Size = UDim2.fromScale(0, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+	}, loadBack)
+	round(loadFill, 3)
+	gradient(loadFill, ACCENT, ACCENT2, 0)
+
+	local function tweenInfo(t, style, dir)
+		return TweenInfo.new(t, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out)
+	end
+
+	-- 1) fondu d'entrée + la neige commence
+	TweenService:Create(root, tweenInfo(0.4), {BackgroundTransparency = 0}):Play()
+	snow.setCount(40, true)
+
+	-- la neige devient de plus en plus dense
+	task.spawn(function()
+		local startT = os.clock()
+		while os.clock() - startT < 3.2 do
+			local a = (os.clock() - startT) / 3.2
+			snow.setCount(math.floor(40 + 220 * a), true)
+			snow.setSpeed(1 + a * 0.9)
+			task.wait(0.08)
+		end
+	end)
+
+	task.wait(0.5)
+
+	-- 2) "loading"
+	TweenService:Create(loading, tweenInfo(0.3), {GroupTransparency = 0}):Play()
+	task.spawn(function()
+		local startT = os.clock()
+		local dur = 2.2
+		while true do
+			local a = math.clamp((os.clock() - startT) / dur, 0, 1)
+			local e = a * a * (3 - 2 * a)
+			loadFill.Size = UDim2.fromScale(e, 1)
+			loadLabel.Text = string.format("Loading  %d%%", math.floor(e * 100))
+			if a >= 1 then break end
+			RunService.Heartbeat:Wait()
+		end
+	end)
+
+	task.wait(1.0)
+
+	-- 3) la neige s'accumule : l'écran devient blanc
+	TweenService:Create(drift, tweenInfo(2.2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
+		Size = UDim2.new(1, 0, 1.2, 0),
+	}):Play()
+
+	task.wait(1.2)
+	TweenService:Create(loading, tweenInfo(0.4), {GroupTransparency = 1}):Play()
+	task.wait(1.4)
+
+	-- écran blanc : la neige passe en bleu clair, plus légère
+	snowGroup.ZIndex = 4
+	snow.setColor(Color3.fromRGB(170, 210, 242))
+	snow.setCount(70, true)
+	snow.setSpeed(0.55)
+
+	-- 4) texte "Welcome to Snowy Hub" animé lettre par lettre
+	local welcome = Instance.new("CanvasGroup")
+	welcome.Size = UDim2.fromScale(1, 1)
+	welcome.BackgroundTransparency = 1
+	welcome.ZIndex = 6
+	welcome.Parent = introGui
+
+	local function buildLine(text, textSize, color, yOffset, height, spacing)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, height)
+		row.AnchorPoint = Vector2.new(0, 0.5)
+		row.Position = UDim2.new(0, 0, 0.5, yOffset)
+		row.BackgroundTransparency = 1
+		row.Parent = welcome
+
+		new("UIListLayout", {
+			FillDirection = Enum.FillDirection.Horizontal,
+			HorizontalAlignment = Enum.HorizontalAlignment.Center,
+			VerticalAlignment = Enum.VerticalAlignment.Center,
+			SortOrder = Enum.SortOrder.LayoutOrder,
+			Padding = UDim.new(0, spacing),
+		}, row)
+
+		local chars = {}
+		for i = 1, #text do
+			local ch = text:sub(i, i)
+			local lbl = Instance.new("TextLabel")
+			lbl.BackgroundTransparency = 1
+			lbl.Text = ch
+			lbl.Font = Enum.Font.GothamBold
+			lbl.TextSize = textSize
+			lbl.TextColor3 = color
+			lbl.TextTransparency = 1
+			lbl.LayoutOrder = i
+			if ch == " " then
+				lbl.Size = UDim2.fromOffset(textSize * 0.4, height)
+			else
+				lbl.AutomaticSize = Enum.AutomaticSize.X
+				lbl.Size = UDim2.fromOffset(0, height)
+			end
+			local sc = Instance.new("UIScale")
+			sc.Scale = 0.3
+			sc.Parent = lbl
+			lbl.Parent = row
+			chars[i] = {label = lbl, scale = sc}
+		end
+		return chars
+	end
+
+	local function animateChars(chars, startDelay, stagger)
+		for i, c in ipairs(chars) do
+			task.delay(startDelay + (i - 1) * stagger, function()
+				TweenService:Create(c.label, tweenInfo(0.5, Enum.EasingStyle.Back), {TextTransparency = 0}):Play()
+				TweenService:Create(c.scale, tweenInfo(0.55, Enum.EasingStyle.Back), {Scale = 1}):Play()
+			end)
+		end
+	end
+
+	local line1 = buildLine("WELCOME TO", 24, Color3.fromRGB(110, 140, 175), -62, 34, 4)
+	local line2 = buildLine("Snowy Hub", 74, Color3.fromRGB(36, 110, 180), -16, 90, 2)
+	animateChars(line1, 0, 0.05)
+	animateChars(line2, 0.55, 0.075)
+
+	-- trait lumineux sous le texte
+	local underline = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0.5, 0, 0.5, 58),
+		Size = UDim2.fromOffset(0, 4),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+	}, welcome)
+	round(underline, 2)
+	gradient(underline, Color3.fromRGB(110, 200, 255), Color3.fromRGB(36, 110, 180), 0)
+	task.delay(1.5, function()
+		TweenService:Create(underline, tweenInfo(0.7, Enum.EasingStyle.Quint), {
+			Size = UDim2.fromOffset(300, 4),
+		}):Play()
+	end)
+
+	task.wait(3.4)
+
+	-- 5) sortie : tout s'efface et le panneau apparaît
+	panel.Visible = true
+	openScale.Scale = 0.92
+	tween(openScale, 0.35, {Scale = 1})
+
+	TweenService:Create(welcome, tweenInfo(0.5), {GroupTransparency = 1}):Play()
+	TweenService:Create(snowGroup, tweenInfo(0.6), {GroupTransparency = 1}):Play()
+	TweenService:Create(drift, tweenInfo(0.7), {BackgroundTransparency = 1}):Play()
+	TweenService:Create(root, tweenInfo(0.7), {BackgroundTransparency = 1}):Play()
+	task.wait(0.8)
+
+	snow.destroy()
+	introGui:Destroy()
+end
+
+do
+	local PLAY_INTRO = true -- mets false pour couper l'intro
+
+	-- pas d'intro après un server hop (le farm reprend direct)
+	local skip = false
+	local okT, tdata = pcall(function()
+		return TeleportService:GetLocalPlayerTeleportData()
+	end)
+	if okT and type(tdata) == "table" and tdata.snowy then
+		skip = true
+	end
+
+	if PLAY_INTRO and not skip then
+		panel.Visible = false
+		task.spawn(function()
+			local ok = pcall(playIntro)
+			panel.Visible = true
+			if not ok then
+				-- en cas d'erreur, on enlève l'écran d'intro pour ne pas bloquer le jeu
+				local leftover = player.PlayerGui:FindFirstChild("SnowyHubIntro")
+				if leftover then leftover:Destroy() end
+			end
+		end)
+	end
+end
+
+-- reprise automatique après un server hop
+do
+	local okData, data = pcall(function()
+		return TeleportService:GetLocalPlayerTeleportData()
+	end)
+	local saved = okData and type(data) == "table" and data.snowy
+	if type(saved) == "table" then
+		sessionCount = tonumber(saved.session) or 0
+		updateCounter()
+		if type(saved.speed) == "number" then
+			setSpeedAlpha((saved.speed - MIN_SPEED) / (MAX_SPEED - MIN_SPEED))
+		end
+		resetWhenFull = saved.reset == true
+		setResetToggle(resetWhenFull)
+		afkActive = saved.afk ~= false
+		setAfkToggle(afkActive)
+		serverHopEnabled = saved.hop == true
+		setHopToggle(serverHopEnabled)
+		if saved.enabled then
+			task.wait(ROUND_START_DELAY)
+			setEnabled(true)
+		end
+	end
+end
